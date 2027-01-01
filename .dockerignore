@@ -1,0 +1,9 @@
+**
+!package.json
+!package-lock.json
+!*.js
+!LICENSE
+!THIRD_PARTY.md
+node_modules/
+data/
+test/

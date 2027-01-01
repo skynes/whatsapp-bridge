@@ -1,0 +1,66 @@
+name: Synthetic checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - name: Scan the source snapshot for secrets
+        run: |
+          curl -fsSL --retry 3 https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz -o "$RUNNER_TEMP/scanner.tar.gz"
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $RUNNER_TEMP/scanner.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/scanner.tar.gz" -C "$RUNNER_TEMP" gitleaks
+          "$RUNNER_TEMP/gitleaks" dir --redact .
+      - name: Check dependency metadata
+        run: |
+          node <<'NODE'
+          const approved = new Set(['MIT', 'ISC', '0BSD', 'BSD-2-Clause', 'BSD-3-Clause', 'Apache-2.0', 'BlueOak-1.0.0']);
+          for (const [path, pkg] of Object.entries(require('./package-lock.json').packages)) {
+            if (!path) continue;
+            if (!approved.has(pkg.license) || !pkg.integrity || !pkg.resolved?.startsWith('https://registry.npmjs.org/')) {
+              throw new Error(`Review dependency: ${path}`);
+            }
+          }
+          NODE
+      - run: npm ci --ignore-scripts --no-audit
+      - run: npm test
+      - run: npm audit --omit=dev --audit-level=high
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Build and smoke-test Compose with synthetic credentials
+        run: |
+          umask 077
+          token=$(openssl rand -hex 32)
+          {
+            echo API_TOKEN=$token
+            echo SESSION_KEY=$(openssl rand -base64 32)
+          } > .env
+          trap 'docker compose down -v; rm -f .env' EXIT
+          docker compose up --build -d
+          container=$(docker compose ps -q bridge)
+          docker inspect -f '{{.Image}}' "$container" > "$RUNNER_TEMP/image-id"
+          test "$(docker exec "$container" id -u)" != 0
+          url=http://127.0.0.1:3082/ready
+          curl -fsS --max-time 5 --retry 8 --retry-connrefused --retry-delay 2 -H "Authorization: Bearer $token" "$url" > /dev/null
+          test "$(curl -sS -o /dev/null -w '%{http_code}' "$url")" = 401
+          docker compose stop
+          test "$(docker inspect -f '{{.State.ExitCode}}' "$container")" = 0
+      - name: Scan local image for high and critical vulnerabilities
+        run: |
+          curl -fsSL --retry 3 https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz -o "$RUNNER_TEMP/trivy.tar.gz"
+          echo "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6  $RUNNER_TEMP/trivy.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/trivy.tar.gz" -C "$RUNNER_TEMP" trivy
+          "$RUNNER_TEMP/trivy" image --image-src docker --scanners vuln --severity HIGH,CRITICAL --exit-code 1 "$(cat "$RUNNER_TEMP/image-id")"

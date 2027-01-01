@@ -54,7 +54,8 @@ jobs:
           docker inspect -f '{{.Image}}' "$container" > "$RUNNER_TEMP/image-id"
           test "$(docker exec "$container" id -u)" != 0
           url=http://127.0.0.1:3082/ready
-          curl -fsS --max-time 5 --retry 8 --retry-connrefused --retry-delay 2 -H "Authorization: Bearer $token" "$url" > /dev/null
+          status=$(curl -sS --max-time 5 --retry 8 --retry-all-errors --retry-delay 2 -H "Authorization: Bearer $token" -o /dev/null -w '%{http_code}' "$url")
+          test "$status" = 200
           test "$(curl -sS -o /dev/null -w '%{http_code}' "$url")" = 401
           docker compose stop
           test "$(docker inspect -f '{{.State.ExitCode}}' "$container")" = 0
